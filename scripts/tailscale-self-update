@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+# Per-host Tailscale updater (macOS Homebrew CLI or Fedora dnf). No prompts:
+# privileged steps use only the narrow sudo rules in
+# opencode/skills/rex-update-tailscale/system/. The tailscaled restart runs as a
+# detached system job so it survives the Tailscale/Rex connection dropping.
+# Usage: tailscale-self-update [--dry-run] | --verify
+set -euo pipefail
+
+DRY=0; MODE=update
+case "${1:-}" in
+    --dry-run) DRY=1 ;;
+    --verify) MODE=verify ;;
+    "") ;;
+    *) printf 'Usage: %s [--dry-run|--verify]\n' "$0" >&2; exit 2 ;;
+esac
+
+os=$(uname -s)
+if [ "$os" = Darwin ]; then
+    TS=/opt/homebrew/bin/tailscale
+    LOG="$HOME/Library/Logs/rex-update-tailscale.log"
+else
+    TS=/usr/bin/tailscale
+    LOG="${XDG_STATE_HOME:-$HOME/.local/state}/rex-update-tailscale.log"
+fi
+mkdir -p "$(dirname "$LOG")"
+
+log() { printf '%s [%s] %s\n' "$(date '+%F %T %Z')" "$(hostname -s)" "$*" | tee -a "$LOG"; }
+run() { if [ "$DRY" = 1 ]; then log "DRY-RUN: $*"; else log "+ $*"; "$@"; fi; }
+
+versions() {
+    local out client daemon
+    out=$("$TS" version --daemon 2>/dev/null || true)
+    client=$(printf '%s\n' "$out" | awk '/^Client:/{print $2; exit}')
+    daemon=$(printf '%s\n' "$out" | awk '/^Daemon:/{print $2; exit}')
+    [ -n "$client" ] || client=$("$TS" version 2>/dev/null | head -1)
+    client=${client%%-*}; daemon=${daemon%%-*}
+    printf '%s %s\n' "${client:-unknown}" "${daemon:-unknown}"
+}
+
+verify() {
+    local c d i
+    for i in $(seq 1 24); do  # up to ~2 min for the daemon to come back
+        read -r c d < <(versions)
+        if [ "$c" != unknown ] && [ "$c" = "$d" ]; then
+            log "OK client=$c daemon=$d"; return 0
+        fi
+        sleep 5
+    done
+    log "MISMATCH client=$c daemon=$d (see log $LOG)"; return 1
+}
+
+[ "$MODE" = verify ] && { verify; exit; }
+
+read -r c0 d0 < <(versions)
+log "start os=$os client=$c0 daemon=$d0 dry_run=$DRY"
+
+if [ "$os" = Darwin ]; then
+    # Homebrew refuses to run as root, so the upgrade runs as the user.
+    # Never touches the Tailscale GUI app (/Applications/Tailscale.app).
+    run /opt/homebrew/bin/brew update --quiet
+    run /opt/homebrew/bin/brew upgrade tailscale || log "brew upgrade: nothing to do or failed"
+    # tailscaled runs from the ROOT LaunchDaemon /Library/LaunchDaemons/sh.brew.tailscale.plist.
+    # (The user LaunchAgent ~/Library/LaunchAgents/sh.brew.tailscale.plist is a stale
+    # duplicate in error 78; it is not the running daemon.)
+    if [ "$DRY" = 1 ]; then
+        log "DRY-RUN: nohup sudo -n /bin/launchctl kickstart -k system/sh.brew.tailscale &"
+        sudo -n -l /bin/launchctl kickstart -k system/sh.brew.tailscale >/dev/null 2>&1 \
+            && log "sudo rule present" || log "WARNING: sudo rule missing (see SKILL.md one-time setup)"
+    else
+        nohup sudo -n /bin/launchctl kickstart -k system/sh.brew.tailscale >>"$LOG" 2>&1 </dev/null &
+        disown || true
+        log "restart job launched (pid $!)"
+    fi
+else
+    # Fedora: root-owned oneshot unit does dnf upgrade + restart, detached via --no-block.
+    if [ "$DRY" = 1 ]; then
+        run dnf check-update --refresh tailscale || true
+        log "DRY-RUN: sudo -n /usr/bin/systemctl start --no-block tailscale-update.service"
+        sudo -n -l /usr/bin/systemctl start --no-block tailscale-update.service >/dev/null 2>&1 \
+            && log "sudo rule present" || log "WARNING: sudo rule missing (see SKILL.md one-time setup)"
+        systemctl cat tailscale-update.service >/dev/null 2>&1 \
+            && log "unit installed" || log "WARNING: tailscale-update.service not installed"
+    else
+        run sudo -n /usr/bin/systemctl start --no-block tailscale-update.service
+        log "job launched; details: journalctl -u tailscale-update.service"
+    fi
+fi
+[ "$DRY" = 1 ] && exit 0
+sleep 10
+verify

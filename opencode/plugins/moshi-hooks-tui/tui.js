@@ -9,50 +9,116 @@
 // selected it last.
 import { createConnection } from "node:net"
 import { homedir } from "node:os"
+import { lstatSync } from "node:fs"
 import { join as pathJoin } from "node:path"
 import { spawnSync } from "node:child_process"
 
 const ROUTE_POLL_INTERVAL_MS = 250
 const RETRY_DELAYS_MS = [250, 1000, 3000]
 
-// Mirrors internal/config.SocketPath.
-function socketPath() {
-  if (process.env.MOSHI_SOCKET_PATH) return process.env.MOSHI_SOCKET_PATH
-  if (process.platform === "darwin") return pathJoin(homedir(), "Library", "Application Support", "Moshi", "moshi-hook.sock")
-  if (process.platform === "win32") return "\\\\.\\pipe\\moshi-hook"
-  if (process.env.XDG_RUNTIME_DIR) return pathJoin(process.env.XDG_RUNTIME_DIR, "moshi-hook.sock")
-  return "/tmp/moshi-hook.sock"
+// Mirrors internal/config.SocketCandidates: where the daemon may listen, in
+// the order to try. MOSHI_SOCKET_PATH, when set, is the only candidate, so
+// tests and dev daemons can point us at a throwaway socket. On Linux the
+// daemon listens in its own XDG_RUNTIME_DIR, which an agent started over SSH
+// or under an old tmux server may not have, so /run/user/<uid> is tried too.
+function socketCandidates() {
+  const override = process.env.MOSHI_SOCKET_PATH
+  if (override) return [override]
+  if (process.platform === "darwin") {
+    return [pathJoin(homedir(), "Library", "Application Support", "Moshi", "moshi-hook.sock")]
+  }
+  if (process.platform === "win32") {
+    return ["\\\\.\\pipe\\moshi-hook"]
+  }
+  const paths = []
+  if (process.env.XDG_RUNTIME_DIR) paths.push(pathJoin(process.env.XDG_RUNTIME_DIR, "moshi-hook.sock"))
+  const uid = process.getuid?.()
+  if (uid !== undefined) paths.push("/run/user/" + uid + "/moshi-hook.sock")
+  paths.push("/tmp/moshi-hook.sock")
+  return [...new Set(paths)]
+}
+
+// Resolves a socket connected to the daemon, or null when it answers nowhere.
+// The candidates include world-writable /tmp, where another local user could
+// bind the name while the daemon is down, so a socket file this user does not
+// own is never dialed. track receives each socket as it starts connecting, so
+// a caller's timeout can destroy one that hangs.
+function dialDaemon(track) {
+  const all = socketCandidates()
+  const uid = process.getuid?.()
+  const ours = (path) => {
+    try {
+      return lstatSync(path).uid === uid
+    } catch {
+      return false
+    }
+  }
+  return dialFirst(all.length > 1 ? all.filter(ours) : all, track)
+}
+
+// ENOENT/ECONNREFUSED mean nothing listens on that path, EACCES/ENOTDIR that
+// it is out of reach (a runtime dir inherited across su): the next path is
+// tried. Any other failure ends the attempt.
+function dialFirst(paths, track) {
+  if (paths.length === 0) return Promise.resolve(null)
+  return new Promise((resolve) => {
+    const sock = createConnection({ path: paths[0] })
+    track(sock)
+    const onError = (err) => {
+      try {
+        sock.destroy()
+      } catch {}
+      const next = ["ENOENT", "ECONNREFUSED", "EACCES", "ENOTDIR"].includes(err?.code ?? "")
+      resolve(next ? dialFirst(paths.slice(1), track) : null)
+    }
+    sock.once("error", onError)
+    // Destroyed by the caller while still connecting.
+    sock.once("close", () => resolve(null))
+    sock.once("connect", () => {
+      // Never leave the socket without an error listener: a late error would
+      // otherwise be thrown at the host process.
+      sock.on("error", () => {})
+      sock.off("error", onError)
+      resolve(sock)
+    })
+  })
 }
 
 // Resolves true only when the daemon acknowledged the envelope.
 function send(envelope) {
   return new Promise((resolve) => {
     let settled = false
+    let sock = null
     const chunks = []
     const finish = (ok) => {
       if (settled) return
       settled = true
       clearTimeout(timer)
-      try { sock.destroy() } catch {}
+      try { sock?.destroy() } catch {}
       resolve(ok)
     }
     const timer = setTimeout(() => finish(false), 1000)
     timer.unref?.()
-    const sock = createConnection({ path: socketPath() })
-    sock.once("error", () => finish(false))
-    sock.once("connect", () => {
-      sock.write(JSON.stringify(envelope) + "\n")
-      sock.end()
-    })
-    sock.on("data", (b) => chunks.push(b))
-    sock.once("close", () => {
-      try { finish(JSON.parse(Buffer.concat(chunks).toString("utf8").split("\n")[0]).type === "ack") } catch { finish(false) }
-    })
+    dialDaemon((dialing) => {
+      sock = dialing
+    }).then((conn) => {
+      if (!conn || settled) {
+        try { conn?.destroy() } catch {}
+        return finish(false)
+      }
+      conn.once("error", () => finish(false))
+      conn.on("data", (b) => chunks.push(b))
+      conn.once("close", () => {
+        try { finish(JSON.parse(Buffer.concat(chunks).toString("utf8").split("\n")[0]).type === "ack") } catch { finish(false) }
+      })
+      conn.write(JSON.stringify(envelope) + "\n")
+      conn.end()
+    }, () => finish(false))
   })
 }
 
 // Variables the daemon's mux drivers detect panes from (internal/mux).
-const MUX_ENV_KEYS = ["REX_BLOCK","REX_SERVER","REX_SESSION","TERN_PANE","TERN_PANE_SOCKET","TERN_WINDOW_KEY","TUIOS_ENV","TUIOS_PANE_ID","TUIOS_SESSION","TUIOS_SOCKET","TUIOS_WINDOW_ID"]
+const MUX_ENV_KEYS = ["HC_SESSION","HC_TERMINAL_ID","HC_TERMINAL_SOCKET","REX_BLOCK","REX_SERVER","REX_SESSION","TERN_PANE","TERN_PANE_SOCKET","TERN_WINDOW_KEY","TUIOS_ENV","TUIOS_PANE_ID","TUIOS_SESSION","TUIOS_SOCKET","TUIOS_WINDOW_ID"]
 
 // Same detection order as the server plugin's resolveTerminalContext.
 // Mux-driver panes (tern, TUIOS, …) travel as muxEnv and are detected by the

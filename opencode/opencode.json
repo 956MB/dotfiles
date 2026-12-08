@@ -1,13 +1,23 @@
 {
   "$schema": "https://opencode.ai/config.json",
   "autoupdate": true,
-  "lsp": true,
   "instructions": [
     "skills/never-say-actually/SKILL.md",
     "skills/i-have-adhd/SKILL.md"
   ],
   "keybinds": {
     "prompt_skills": "<leader>k"
+  },
+  "lsp": true,
+  "mcp": {
+    "poo": {
+      "command": [
+        "/Applications/Poo.app/Contents/Resources/bin/poo",
+        "mcp"
+      ],
+      "enabled": true,
+      "type": "local"
+    }
   },
   "plugin": [
     "@ramarivera/opencode-model-announcer",

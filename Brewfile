@@ -14,6 +14,7 @@ tap "AlexsJones/llmfit"
 tap "xcodesorg/made"
 tap "dmmulroy"
 tap "anomalyco"
+tap "morajabi"
 
 # Cross-platform packages (work on both macOS and Linux)
 brew "rtk"
@@ -195,6 +196,8 @@ brew "jjui"
 brew "dmmulroy/tap/jj-starship"
 brew "libheif"
 brew "anomalyco/tap/opencode-v2"
+brew "socat"
+brew "witr"
 
 # macOS-specific
 cask "abue-ammar/tinycast/tinycast@beta" if OS.mac?
@@ -237,6 +240,8 @@ cask "vesktop" if OS.mac?
 cask "wine-stable" if OS.mac?
 cask "xquartz" if OS.mac?
 cask "zen"
+cask "anomalyco/tap/hex" if OS.mac?
+cask "morajabi/tap/poo-app" if OS.mac?
 
 # Linux-specific
 brew "xclip" if OS.linux?

@@ -52,6 +52,8 @@ fish/conf.d/env.fish
 /herdr/.plugins.lock
 /lazygit/github_pull_requests.json
 /opencode/.skill-lock.json
+# symlink into ~/.local/share/terminal-browser (machine-local absolute path)
+/opencode/skills/terminal-browser
 
 # Linux GTK themes (machine-local, not tracked)
 themes/adw-gtk3-neutral-dark/

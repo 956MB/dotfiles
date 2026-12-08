@@ -1,0 +1,11 @@
+# Fedora: install to /etc/systemd/system/tailscale-update.service (root-owned).
+# Started detached by scripts/tailscale-self-update via `systemctl start --no-block`.
+[Unit]
+Description=Upgrade Tailscale from dnf and restart tailscaled
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/dnf upgrade --refresh -y tailscale
+ExecStartPost=/usr/bin/systemctl restart tailscaled.service

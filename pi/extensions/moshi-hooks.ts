@@ -6,10 +6,10 @@
 // interrupted. Debug replay: pipe a normalized payload JSON into the CLI
 // adapter, "moshi-hook pi-hook".
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent"
-import { createConnection } from "node:net"
+import { createConnection, type Socket } from "node:net"
 import { homedir } from "node:os"
 import { isAbsolute, join as pathJoin } from "node:path"
-import { closeSync, openSync, readFileSync, readSync } from "node:fs"
+import { closeSync, lstatSync, openSync, readFileSync, readSync } from "node:fs"
 import { spawnSync } from "node:child_process"
 
 // Kept for debugging / manual replay through the CLI adapter above.
@@ -18,22 +18,72 @@ const helperBinary = "/opt/homebrew/opt/moshi-hook/bin/moshi-hook"
 const agentSource = "pi"
 const agentDisplayName = "Pi"
 
-// Mirrors internal/config.SocketPath. The MOSHI_SOCKET_PATH override wins
-// over the per-platform default so tests and dev daemons can point us at a
-// throwaway socket.
-function resolveSocketPath(): string {
+// Mirrors internal/config.SocketCandidates: where the daemon may listen, in
+// the order to try. MOSHI_SOCKET_PATH, when set, is the only candidate, so
+// tests and dev daemons can point us at a throwaway socket. On Linux the
+// daemon listens in its own XDG_RUNTIME_DIR, which an agent started over SSH
+// or under an old tmux server may not have, so /run/user/<uid> is tried too.
+function socketCandidates(): string[] {
   const override = process.env.MOSHI_SOCKET_PATH
-  if (override) return override
+  if (override) return [override]
   if (process.platform === "darwin") {
-    return pathJoin(homedir(), "Library", "Application Support", "Moshi", "moshi-hook.sock")
+    return [pathJoin(homedir(), "Library", "Application Support", "Moshi", "moshi-hook.sock")]
   }
   if (process.platform === "win32") {
-    return "\\\\.\\pipe\\moshi-hook"
+    return ["\\\\.\\pipe\\moshi-hook"]
   }
-  if (process.env.XDG_RUNTIME_DIR) {
-    return pathJoin(process.env.XDG_RUNTIME_DIR, "moshi-hook.sock")
+  const paths: string[] = []
+  if (process.env.XDG_RUNTIME_DIR) paths.push(pathJoin(process.env.XDG_RUNTIME_DIR, "moshi-hook.sock"))
+  const uid = process.getuid?.()
+  if (uid !== undefined) paths.push("/run/user/" + uid + "/moshi-hook.sock")
+  paths.push("/tmp/moshi-hook.sock")
+  return [...new Set(paths)]
+}
+
+// Resolves a socket connected to the daemon, or null when it answers nowhere.
+// The candidates include world-writable /tmp, where another local user could
+// bind the name while the daemon is down, so a socket file this user does not
+// own is never dialed. track receives each socket as it starts connecting, so
+// a caller's timeout can destroy one that hangs.
+function dialDaemon(track: (sock: Socket) => void): Promise<Socket | null> {
+  const all = socketCandidates()
+  const uid = process.getuid?.()
+  const ours = (path: string) => {
+    try {
+      return lstatSync(path).uid === uid
+    } catch {
+      return false
+    }
   }
-  return "/tmp/moshi-hook.sock"
+  return dialFirst(all.length > 1 ? all.filter(ours) : all, track)
+}
+
+// ENOENT/ECONNREFUSED mean nothing listens on that path, EACCES/ENOTDIR that
+// it is out of reach (a runtime dir inherited across su): the next path is
+// tried. Any other failure ends the attempt.
+function dialFirst(paths: string[], track: (sock: Socket) => void): Promise<Socket | null> {
+  if (paths.length === 0) return Promise.resolve(null)
+  return new Promise((resolve) => {
+    const sock = createConnection({ path: paths[0] })
+    track(sock)
+    const onError = (err: { code?: string }) => {
+      try {
+        sock.destroy()
+      } catch {}
+      const next = ["ENOENT", "ECONNREFUSED", "EACCES", "ENOTDIR"].includes(err?.code ?? "")
+      resolve(next ? dialFirst(paths.slice(1), track) : null)
+    }
+    sock.once("error", onError)
+    // Destroyed by the caller while still connecting.
+    sock.once("close", () => resolve(null))
+    sock.once("connect", () => {
+      // Never leave the socket without an error listener: a late error would
+      // otherwise be thrown at the host process.
+      sock.on("error", () => {})
+      sock.off("error", onError)
+      resolve(sock)
+    })
+  })
 }
 
 // One-message-per-connection wire protocol (see internal/socket/server.go):
@@ -61,32 +111,35 @@ function sendEnvelope(envelope: Record<string, unknown>): void {
 
 function deliverEnvelope(envelope: Record<string, unknown>): Promise<void> {
   return new Promise<void>((resolve) => {
-    try {
-      const sock = createConnection({ path: resolveSocketPath() })
-      const timer = setTimeout(() => {
-        try {
-          sock.destroy()
-        } catch {}
-        resolve()
-      }, sendTimeoutMs)
-      sock.once("close", () => {
-        clearTimeout(timer)
-        resolve()
-      })
-      sock.setNoDelay(true)
-      sock.on("error", () => {
-        try {
-          sock.destroy()
-        } catch {}
-      })
-      sock.once("connect", () => {
-        sock.write(JSON.stringify(envelope) + "\n")
-        sock.end()
-      })
-      sock.on("data", () => {})
-    } catch {
+    let sock: Socket | null = null
+    let done = false
+    const finish = () => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      try {
+        sock?.destroy()
+      } catch {}
       resolve()
     }
+    const timer = setTimeout(finish, sendTimeoutMs)
+    dialDaemon((dialing) => {
+      sock = dialing
+    }).then((conn) => {
+      if (!conn || done) {
+        // Connected only after the timeout: nothing is waiting for it.
+        try {
+          conn?.destroy()
+        } catch {}
+        return finish()
+      }
+      conn.once("close", finish)
+      conn.setNoDelay(true)
+      conn.on("error", finish)
+      conn.on("data", () => {})
+      conn.write(JSON.stringify(envelope) + "\n")
+      conn.end()
+    }, finish)
   })
 }
 
@@ -124,7 +177,7 @@ interface TerminalContext {
 
 // Variables the daemon's mux drivers detect panes from; rendered by the
 // installer from internal/mux's registry.
-const muxEnvKeys: string[] = ["REX_BLOCK","REX_SERVER","REX_SESSION","TERN_PANE","TERN_PANE_SOCKET","TERN_WINDOW_KEY","TUIOS_ENV","TUIOS_PANE_ID","TUIOS_SESSION","TUIOS_SOCKET","TUIOS_WINDOW_ID"]
+const muxEnvKeys: string[] = ["HC_SESSION","HC_TERMINAL_ID","HC_TERMINAL_SOCKET","REX_BLOCK","REX_SERVER","REX_SESSION","TERN_PANE","TERN_PANE_SOCKET","TERN_WINDOW_KEY","TUIOS_ENV","TUIOS_PANE_ID","TUIOS_SESSION","TUIOS_SOCKET","TUIOS_WINDOW_ID"]
 
 function runForOutput(command: string, args: string[], timeout: number): string {
   try {
@@ -243,6 +296,13 @@ function textFromMessage(value: unknown): string {
     textFromContent((message.message as Record<string, unknown> | undefined)?.content),
     textFromContent((message.entry as Record<string, unknown> | undefined)?.content),
   )
+}
+
+// stopError is why a turn failed: Pi records a provider refusal ("Provider
+// finish_reason: content_filter") or a network error as stopReason "error"
+// with an errorMessage, usually with no text at all.
+function stopError(message: Record<string, unknown>): string {
+  return message.stopReason === "error" ? firstString(message.errorMessage) : ""
 }
 
 function modelLabel(model: unknown): string {
@@ -505,6 +565,7 @@ function baseEnvelope(payload: HookPayload, sessionId: string, eventName: string
     projectName: projectNameForCwd(payload.cwd),
     terminalKind: terminalContext.terminalKind,
     muxEnv: terminalContext.muxEnv,
+    agentPid: process.pid,
     tmuxSession: terminalContext.tmuxSession,
     tmuxWindow: terminalContext.tmuxWindow,
     tmuxPane: terminalContext.tmuxPane,
@@ -601,6 +662,22 @@ function handleEvent(payload: HookPayload): void {
       sendEnvelope(envelope)
       return
     }
+    case "PromptBlocked": {
+      // An extension's dialog waits for the user in the terminal. Without an
+      // action id or prompt, no approval bar opens: it only says so.
+      if (isChild) return
+      const title = agentDisplayName + " is waiting for input"
+      const envelope = baseEnvelope(payload, sessionId, "PromptBlocked")
+      envelope.category = "approval_required"
+      envelope.toolName = "ui_prompt"
+      envelope.title = title
+      envelope.subtitle = "Answer in terminal"
+      envelope.message = plainTextClip(firstString(payload.reason), 256)
+      state.lastToolName = "ui_prompt"
+      state.lastEventTitle = title
+      sendEnvelope(envelope)
+      return
+    }
     case "PlanReview": {
       // The native plan review is open. The plan rides along as the Chat
       // View card; without an action id no approval bar opens.
@@ -629,21 +706,49 @@ function handleEvent(payload: HookPayload): void {
       // The native Ask dialog is open. Its questions ride along as the Chat
       // View card; without an action id no approval bar opens.
       if (isChild) return
-      const questions = askQuestions(payload.tool_input)
-      if (questions.length === 0) return
+      // Pi's extension forms arrive as card questions already (with the
+      // form that draws them); OMP and OmO pass their tool's arguments.
+      const toolName = firstString(payload.tool_name) || "ask"
+      const questions = Array.isArray(payload.questions)
+        ? (payload.questions as Array<Record<string, unknown>>).filter((q) => firstString(q.question) !== "")
+        : askQuestions(payload.tool_input)
+      if (questions.length === 0 || (Array.isArray(payload.questions) && questions.length !== payload.questions.length)) {
+        // An ask Chat View cannot read (a new argument shape): the daemon
+        // logs it, so the next schema change is not silent.
+        const unread = baseEnvelope(payload, sessionId, "QuestionUnreadable")
+        unread.toolName = toolName
+        sendEnvelope(unread)
+        return
+      }
       const title = agentDisplayName + " has a question"
       const prompt: Record<string, unknown> = { kind: "question", questions }
       const toolUseId = firstString(payload.tool_use_id)
       if (toolUseId) prompt.toolUseId = toolUseId
+      const form = firstString(payload.question_form)
+      if (form) prompt.form = form
       const envelope = baseEnvelope(payload, sessionId, "QuestionAsked")
       envelope.category = "approval_required"
-      envelope.toolName = "ask"
+      envelope.toolName = toolName
       envelope.title = title
       envelope.subtitle = "Answer in terminal"
       envelope.message = plainTextClip(firstString(questions[0].question), 256)
       envelope.interactivePrompt = prompt
-      state.lastToolName = "ask"
+      state.lastToolName = toolName
       state.lastEventTitle = title
+      sendEnvelope(envelope)
+      return
+    }
+    case "Subagents": {
+      // Category-less: the daemon stores the list and publishes nothing.
+      const envelope = baseEnvelope(payload, sessionId, "Subagents")
+      envelope.subagents = Array.isArray(payload.subagents) ? payload.subagents : []
+      sendEnvelope(envelope)
+      return
+    }
+    case "Commands": {
+      // Category-less: the daemon stores the list and publishes nothing.
+      const envelope = baseEnvelope(payload, sessionId, "Commands")
+      envelope.commands = Array.isArray(payload.commands) ? payload.commands : []
       sendEnvelope(envelope)
       return
     }
@@ -680,8 +785,12 @@ function handleEvent(payload: HookPayload): void {
     case "TurnEnd": {
       if (isChild) return
       const assistant = firstString(payload.last_assistant_message)
-      if (!recordTaskCompletion(state, plainTextClip(assistant, 200), nowSeconds())) return
-      const title = plainTextClip(assistant, 80) || agentDisplayName + " complete"
+      // A failed turn's notification says why it stopped. The reason is not
+      // markdown: stripping would eat finish_reason's underscores.
+      const failure = firstString(payload.stop_error).replace(mdWhitespace, " ").trim()
+      const summary = (n: number) => failure ? truncateText(failure, n) : plainTextClip(assistant, n)
+      if (!recordTaskCompletion(state, summary(200), nowSeconds())) return
+      const title = summary(80) || agentDisplayName + " complete"
       const envelope = baseEnvelope(payload, sessionId, payload.hook_event_name)
       envelope.category = "task_complete"
       envelope.title = title
@@ -695,10 +804,23 @@ function handleEvent(payload: HookPayload): void {
   }
 }
 
+// capPreview mirrors the Go hook's truncate(preview, 8 KiB): UTF-8 bytes,
+// cut on a rune boundary, "…" appended within the cap.
+function capPreview(preview: string): string {
+  const bytes = new TextEncoder().encode(preview)
+  if (bytes.length <= 8192) return preview
+  let cut = 8192 - 3
+  while (cut > 0 && (bytes[cut] & 0xC0) === 0x80) cut--
+  return new TextDecoder().decode(bytes.subarray(0, cut)) + "…"
+}
+
 // askQuestions is the in-module port of interactivePromptQuestions in
-// internal/cli/hook_interactive_prompt.go, over OMP's ask arguments.
+// internal/cli/hook_interactive_prompt.go, over OMP's ask arguments and
+// Senpi's ask-user questions. OMP 18.18.3+ asks with one HTML form instead
+// ({ html }); only this module reads that shape (askFormQuestions).
 function askQuestions(input: unknown): Array<Record<string, unknown>> {
   const record = input && typeof input === "object" ? input as Record<string, unknown> : {}
+  if (typeof record.html === "string") return askFormQuestions(record.html)
   const out: Array<Record<string, unknown>> = []
   for (const item of Array.isArray(record.questions) ? record.questions : []) {
     if (!item || typeof item !== "object") continue
@@ -712,8 +834,13 @@ function askQuestions(input: unknown): Array<Record<string, unknown>> {
       const o = option as Record<string, unknown>
       const label = firstString(o.label)
       if (!label) continue
-      options.push({ label, description: firstString(o.description) })
-      if (firstString(o.preview)) hasPreview = true
+      const opt: Record<string, unknown> = { label, description: firstString(o.description) }
+      const preview = firstString(o.preview)
+      if (preview) {
+        opt.preview = capPreview(preview)
+        hasPreview = true
+      }
+      options.push(opt)
     }
     const entry: Record<string, unknown> = {
       header: firstString(q.header),
@@ -729,6 +856,596 @@ function askQuestions(input: unknown): Array<Record<string, unknown>> {
       entry.recommendedIndex = recommended
     }
     out.push(entry)
+  }
+  return out
+}
+
+// OMP's HTML form ask, reduced to Chat View questions. This mirrors the
+// subset of pi-tui's html-form parse.ts and fieldQuestions (data.ts) that
+// decides which questions the form asks, in which order, with which options:
+// radios and checkboxes join one question per type and name wherever they
+// sit, a <select> is one question, and a question reads its control's own
+// label, else the paragraph right before it, else its fieldset's legend,
+// else a lone option's label, else its name. OMP runs extensions without a
+// DOM, so the markup is read by a small tolerant parser.
+
+interface FormElement {
+  tag: string
+  attrs: Record<string, string>
+  children: Array<FormElement | string>
+  parent?: FormElement
+}
+
+const formVoidTags = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"])
+const formRawTags = new Set(["script", "style", "textarea", "title"])
+// Opening one of these closes an open <p>, as an HTML parser does.
+const formClosesP = new Set(["address", "article", "aside", "blockquote", "details", "div", "dl", "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "li", "main", "nav", "ol", "p", "pre", "section", "table", "ul", "dd", "dt"])
+// Opening a key tag closes the nearest open tag of the first list, searched
+// no further up than a tag of the second.
+const formImpliedEnds: Record<string, [string[], string[]]> = {
+  li: [["li"], ["ul", "ol"]],
+  dt: [["dt", "dd"], ["dl"]],
+  dd: [["dt", "dd"], ["dl"]],
+  option: [["option"], ["select", "datalist"]],
+  optgroup: [["option", "optgroup"], ["select"]],
+  tr: [["tr"], ["table"]],
+  td: [["td", "th"], ["tr", "table"]],
+  th: [["td", "th"], ["tr", "table"]],
+  thead: [["thead", "tbody", "tfoot"], ["table"]],
+  tbody: [["thead", "tbody", "tfoot"], ["table"]],
+  tfoot: [["thead", "tbody", "tfoot"], ["table"]],
+}
+const formEntities: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: "\"", apos: "'", nbsp: " " }
+
+function decodeFormEntities(text: string): string {
+  return text.replace(/&(#x[0-9a-f]+|#[0-9]+|[a-z]+);/gi, (whole, name: string) => {
+    if (name[0] === "#") {
+      const code = name[1] === "x" || name[1] === "X" ? parseInt(name.slice(2), 16) : parseInt(name.slice(1), 10)
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : whole
+    }
+    return formEntities[name.toLowerCase()] ?? whole
+  })
+}
+
+function parseFormTree(html: string): FormElement {
+  const root: FormElement = { tag: "#root", attrs: {}, children: [] }
+  let current = root
+  const closeTo = (element: FormElement) => {
+    current = element.parent ?? root
+  }
+  // The nearest open tag, searched no further up than a stop tag.
+  const open = (tags: string[], stops: string[]): FormElement | undefined => {
+    for (let node: FormElement | undefined = current; node && node !== root; node = node.parent) {
+      if (tags.includes(node.tag)) return node
+      if (stops.includes(node.tag)) return undefined
+    }
+    return undefined
+  }
+  const length = html.length
+  let index = 0
+  while (index < length) {
+    const lt = html.indexOf("<", index)
+    if (lt < 0) {
+      current.children.push(decodeFormEntities(html.slice(index)))
+      break
+    }
+    if (lt > index) current.children.push(decodeFormEntities(html.slice(index, lt)))
+    if (html.startsWith("<!--", lt)) {
+      const end = html.indexOf("-->", lt + 4)
+      index = end < 0 ? length : end + 3
+      continue
+    }
+    if (html[lt + 1] === "!" || html[lt + 1] === "?") {
+      const end = html.indexOf(">", lt)
+      index = end < 0 ? length : end + 1
+      continue
+    }
+    const closing = html[lt + 1] === "/"
+    const nameMatch = /^[A-Za-z][A-Za-z0-9:-]*/.exec(html.slice(lt + (closing ? 2 : 1), lt + 64))
+    if (!nameMatch) {
+      current.children.push("<")
+      index = lt + 1
+      continue
+    }
+    const tag = nameMatch[0].toLowerCase()
+    let cursor = lt + (closing ? 2 : 1) + nameMatch[0].length
+    const attrs: Record<string, string> = {}
+    let selfClosing = false
+    while (cursor < length) {
+      while (cursor < length && /\s/.test(html[cursor])) cursor++
+      if (html[cursor] === ">") {
+        cursor++
+        break
+      }
+      if (html.startsWith("/>", cursor)) {
+        selfClosing = true
+        cursor += 2
+        break
+      }
+      if (html[cursor] === "/") {
+        cursor++
+        continue
+      }
+      const attrMatch = /^[^\s\/>=]+/.exec(html.slice(cursor, cursor + 256))
+      if (!attrMatch) {
+        cursor++
+        continue
+      }
+      cursor += attrMatch[0].length
+      while (cursor < length && /\s/.test(html[cursor])) cursor++
+      let value = ""
+      if (html[cursor] === "=") {
+        cursor++
+        while (cursor < length && /\s/.test(html[cursor])) cursor++
+        const quote = html[cursor]
+        if (quote === "\"" || quote === "'") {
+          const end = html.indexOf(quote, cursor + 1)
+          value = html.slice(cursor + 1, end < 0 ? length : end)
+          cursor = end < 0 ? length : end + 1
+        } else {
+          const bare = /^[^\s>]*/.exec(html.slice(cursor))![0]
+          value = bare
+          cursor += bare.length
+        }
+      }
+      const attr = attrMatch[0].toLowerCase()
+      if (!(attr in attrs)) attrs[attr] = decodeFormEntities(value)
+    }
+    index = cursor
+    if (closing) {
+      const element = open([tag], [])
+      if (element) closeTo(element)
+      continue
+    }
+    if (formClosesP.has(tag)) {
+      const paragraph = open(["p"], ["table", "td", "th", "button", "caption"])
+      if (paragraph) closeTo(paragraph)
+    }
+    const rule = formImpliedEnds[tag]
+    if (rule) {
+      const sibling = open(rule[0], rule[1])
+      if (sibling) closeTo(sibling)
+    }
+    const element: FormElement = { tag, attrs, children: [], parent: current }
+    current.children.push(element)
+    if (formVoidTags.has(tag) || selfClosing) continue
+    if (formRawTags.has(tag)) {
+      const end = html.toLowerCase().indexOf("</" + tag, index)
+      const raw = html.slice(index, end < 0 ? length : end)
+      if (raw) element.children.push(tag === "textarea" || tag === "title" ? decodeFormEntities(raw) : raw)
+      const close = end < 0 ? -1 : html.indexOf(">", end)
+      index = close < 0 ? length : close + 1
+      continue
+    }
+    current = element
+  }
+  return root
+}
+
+function formElements(node: FormElement, tags: Set<string>): FormElement[] {
+  const found: FormElement[] = []
+  const visit = (element: FormElement) => {
+    for (const child of element.children) {
+      if (typeof child === "string") continue
+      if (tags.has(child.tag)) found.push(child)
+      visit(child)
+    }
+  }
+  visit(node)
+  return found
+}
+
+function formChildElements(node: FormElement): FormElement[] {
+  return node.children.filter((child): child is FormElement => typeof child !== "string")
+}
+
+function formClosest(node: FormElement, tag: string): FormElement | undefined {
+  for (let element: FormElement | undefined = node; element; element = element.parent) {
+    if (element.tag === tag) return element
+  }
+  return undefined
+}
+
+function formContains(outer: FormElement, inner: FormElement): boolean {
+  for (let element: FormElement | undefined = inner; element; element = element.parent) {
+    if (element === outer) return true
+  }
+  return false
+}
+
+function formTextContent(node: FormElement): string {
+  return node.children.map((child) => typeof child === "string" ? child : formTextContent(child)).join("")
+}
+
+function hasFormAttr(node: FormElement, name: string): boolean {
+  return name in node.attrs
+}
+
+// Whitespace collapsed as HTML layout does; hard breaks survive until oneLine.
+function normalizeFormText(text: string): string {
+  return text.replace(/[^\S\n]+/g, " ").replace(/ ?\n ?/g, "\n").trim()
+}
+
+function oneFormLine(text: string): string {
+  return text.replace(/\s+/g, " ").trim()
+}
+
+interface FormOption { label: string, value: string, checked: boolean, disabled: boolean }
+interface FormField {
+  kind: "choice" | "text"
+  name: string
+  multi: boolean
+  select: boolean
+  other: boolean
+  label: string
+  options: FormOption[]
+  // A text field's prefilled value and placeholder, and whether it is required.
+  value: string
+  placeholder: string
+  required: boolean
+  // A text field's <input type> ("textarea" for a textarea) and the checks
+  // OMP's fieldError runs on submit.
+  type: string
+  pattern?: string
+  min?: number
+  max?: number
+  minLength?: number
+  maxLength?: number
+}
+
+// Mirrors numberAttr in pi-tui's html-form/parse.ts.
+function formNumberAttr(control: FormElement, name: string): number | undefined {
+  const raw = control.attrs[name]
+  if (raw === undefined || raw.trim() === "") return undefined
+  const value = Number(raw)
+  return Number.isFinite(value) ? value : undefined
+}
+type FormBlock = { kind: "text", text: string } | { kind: "other" } | { kind: "field", field: FormField }
+interface FormSection { title: string, blocks: FormBlock[] }
+
+const formControlTags = new Set(["input", "select", "textarea"])
+const formSkippedTags = new Set(["button", "head", "iframe", "link", "meta", "noscript", "script", "style", "template", "title"])
+const formBlockTags = new Set(["address", "article", "aside", "blockquote", "dd", "details", "div", "dl", "dt", "figure", "figcaption", "footer", "header", "li", "main", "nav", "p", "section"])
+const formHeadingTags = new Set(["h1", "h2", "h3", "h4", "h5", "h6", "summary"])
+const formIgnoredInputs = new Set(["button", "file", "image", "reset", "submit"])
+
+function parseAskForm(html: string): { sections: FormSection[], fields: FormField[] } {
+  const tree = parseFormTree(html)
+  const root = formElements(tree, new Set(["form"]))[0] ?? tree
+  const sections: FormSection[] = []
+  const fields: FormField[] = []
+  const groups = new Map<string, FormField>()
+  const labelFor = new Map<string, FormElement>()
+  let section: FormSection = { title: "", blocks: [] }
+  sections.push(section)
+  let inline = ""
+  let fieldsetDepth = 0
+
+  const ids = new Set<string>()
+  for (const control of formElements(root, formControlTags)) {
+    if (control.attrs.id) ids.add(control.attrs.id)
+  }
+  for (const label of formElements(root, new Set(["label"]))) {
+    const target = label.attrs.for
+    if (target && ids.has(target) && !labelFor.has(target)) labelFor.set(target, label)
+  }
+
+  const flush = () => {
+    const text = normalizeFormText(inline)
+    inline = ""
+    if (text) section.blocks.push({ kind: "text", text })
+  }
+  const startSection = (title: string) => {
+    if (section.blocks.length === 0 && !section.title) {
+      section.title = title
+      return
+    }
+    section = { title, blocks: [] }
+    sections.push(section)
+  }
+  const textOf = (element: FormElement): string => {
+    let text = ""
+    const visit = (node: FormElement | string) => {
+      if (typeof node === "string") {
+        text += node
+        return
+      }
+      if (formSkippedTags.has(node.tag) || formControlTags.has(node.tag) || node.tag === "svg") return
+      if (node.tag === "br") {
+        text += "\n"
+        return
+      }
+      if (node.tag === "img") {
+        text += node.attrs.alt ?? ""
+        return
+      }
+      if (formBlockTags.has(node.tag) || formHeadingTags.has(node.tag)) text += " "
+      for (const child of node.children) visit(child)
+    }
+    for (const child of element.children) visit(child)
+    return normalizeFormText(text)
+  }
+  const addField = (field: FormField) => {
+    fields.push(field)
+    section.blocks.push({ kind: "field", field })
+  }
+  const detachedLabel = (control: FormElement): string => {
+    const label = control.attrs.id ? labelFor.get(control.attrs.id) : undefined
+    if (label) return textOf(label)
+    const text = control.attrs["aria-label"] ?? control.attrs.title
+    return text ? normalizeFormText(text) : ""
+  }
+  const nameLabel = (name: string) => name.replace(/[_-]+/g, " ")
+  const addControl = (control: FormElement, wrapping: string) => {
+    flush()
+    const label = wrapping || detachedLabel(control)
+    const name = control.attrs.name ?? ""
+    const placeholder = control.attrs.placeholder ?? ""
+    const required = hasFormAttr(control, "required")
+    if (control.tag === "select") {
+      const multi = hasFormAttr(control, "multiple")
+      const options: FormOption[] = formElements(control, new Set(["option"])).map((option) => {
+        const text = oneFormLine(formTextContent(option))
+        return { label: text, value: option.attrs.value ?? text, checked: hasFormAttr(option, "selected"), disabled: hasFormAttr(option, "disabled") }
+      })
+      // A single select always has a selection: the first enabled option unless one is marked.
+      if (!multi && !options.some((option) => option.checked)) {
+        const first = options.find((option) => !option.disabled)
+        if (first) first.checked = true
+      }
+      addField({ kind: "choice", name, multi, select: true, other: false, label, options, value: "", placeholder: "", required, type: "select" })
+      return
+    }
+    if (control.tag === "textarea") {
+      const value = formTextContent(control).replace(/^\r?\n/, "")
+      addField({
+        kind: "text", name, multi: false, select: false, other: false, label: label || nameLabel(name), options: [], value, placeholder, required,
+        type: "textarea", minLength: formNumberAttr(control, "minlength"), maxLength: formNumberAttr(control, "maxlength"),
+      })
+      return
+    }
+    const type = (control.attrs.type ?? "text").toLowerCase()
+    if (formIgnoredInputs.has(type) || type === "hidden") return
+    if (type === "radio" || type === "checkbox") {
+      const value = control.attrs.value
+      const option: FormOption = {
+        value: value ?? "on",
+        label: label || value || name,
+        checked: hasFormAttr(control, "checked"),
+        disabled: hasFormAttr(control, "disabled"),
+      }
+      const key = type + "\u0000" + name
+      const group = groups.get(key)
+      if (group) {
+        group.options.push(option)
+        group.required ||= required
+        return
+      }
+      const field: FormField = { kind: "choice", name, multi: type === "checkbox", select: false, other: false, label: "", options: [option], value: "", placeholder: "", required, type }
+      groups.set(key, field)
+      addField(field)
+      return
+    }
+    addField({
+      kind: "text", name, multi: false, select: false, other: false, label: label || nameLabel(name), options: [],
+      value: control.attrs.value ?? "", placeholder, required, type,
+      pattern: control.attrs.pattern, min: formNumberAttr(control, "min"), max: formNumberAttr(control, "max"),
+      minLength: formNumberAttr(control, "minlength"), maxLength: formNumberAttr(control, "maxlength"),
+    })
+  }
+  const walkChildren = (node: FormElement) => {
+    for (const child of node.children) walk(child)
+  }
+  const walk = (node: FormElement | string): void => {
+    if (typeof node === "string") {
+      inline += node
+      return
+    }
+    const tag = node.tag
+    if (formSkippedTags.has(tag)) return
+    switch (tag) {
+      case "br":
+        inline += "\n"
+        return
+      case "hr":
+        flush()
+        return
+      case "input":
+      case "select":
+      case "textarea":
+        addControl(node, "")
+        return
+      case "label": {
+        const target = node.attrs.for
+        if (target && labelFor.get(target) === node) return
+        const controls = formElements(node, formControlTags)
+        if (controls.length === 0) {
+          walkChildren(node)
+          return
+        }
+        flush()
+        const text = textOf(node)
+        for (const control of controls) addControl(control, text)
+        return
+      }
+      case "fieldset": {
+        flush()
+        const legend = formChildElements(node).find((child) => child.tag === "legend")
+        if (fieldsetDepth > 0) {
+          if (legend) walk(legend)
+        } else {
+          startSection(legend ? textOf(legend) : "")
+        }
+        fieldsetDepth++
+        for (const child of node.children) {
+          if (child !== legend) walk(child)
+        }
+        flush()
+        fieldsetDepth--
+        if (fieldsetDepth === 0) startSection("")
+        return
+      }
+      case "legend":
+        flush()
+        walkChildren(node)
+        flush()
+        return
+      case "ul":
+      case "ol": {
+        flush()
+        if (formElements(node, formControlTags).length > 0) {
+          // A list of controls is layout, not content: walk it as flow.
+          walkChildren(node)
+          flush()
+          return
+        }
+        if (formChildElements(node).some((item) => item.tag === "li" && textOf(item))) section.blocks.push({ kind: "other" })
+        return
+      }
+      case "pre":
+        flush()
+        section.blocks.push({ kind: "other" })
+        return
+      case "table": {
+        flush()
+        const rows = formElements(node, new Set(["tr"])).filter((row) => formClosest(row, "table") === node)
+        const cellsOf = (row: FormElement) => formChildElements(row).filter((cell) => cell.tag === "td" || cell.tag === "th")
+        if (formElements(node, formControlTags).length === 0) {
+          if (rows.some((row) => cellsOf(row).length > 0)) section.blocks.push({ kind: "other" })
+          return
+        }
+        // A table of controls: each row's text becomes a line, and an
+        // unlabeled control borrows its column header.
+        let header: string[] = []
+        for (const row of rows) {
+          const cells = cellsOf(row)
+          if (cells.every((cell) => cell.tag === "th") && formElements(row, formControlTags).length === 0) {
+            header = cells.map((cell) => textOf(cell))
+            continue
+          }
+          const texts: string[] = []
+          for (const cell of cells) {
+            if (formElements(cell, formControlTags).length > 0) continue
+            const text = textOf(cell)
+            if (text) texts.push(text)
+          }
+          if (texts.length > 0) section.blocks.push({ kind: "text", text: texts.join(" · ") })
+          cells.forEach((cell, column) => {
+            for (const control of formElements(cell, formControlTags)) {
+              const own = formClosest(control, "label")
+              const text = own && formContains(cell, own) ? textOf(own) : textOf(cell)
+              addControl(control, text || (header[column] ?? ""))
+            }
+          })
+        }
+        return
+      }
+      case "img":
+        if (!(node.attrs.src ?? "").trim()) return
+        flush()
+        section.blocks.push({ kind: "other" })
+        return
+      case "svg":
+        flush()
+        section.blocks.push({ kind: "other" })
+        return
+    }
+    if (formHeadingTags.has(tag) || formBlockTags.has(tag)) {
+      flush()
+      walkChildren(node)
+      flush()
+      return
+    }
+    walkChildren(node)
+  }
+
+  walkChildren(root)
+  flush()
+  for (const field of fields) {
+    if (field.kind !== "choice" || field.select || field.options.length < 2) continue
+    field.other = !field.options.some((option) => /^\s*other\b/i.test(option.label))
+  }
+  return { sections, fields }
+}
+
+// Mirrors fieldQuestions in pi-tui's html-form/data.ts.
+function askFormFieldQuestions(sections: FormSection[]): Map<FormField, string> {
+  const questions = new Map<FormField, string>()
+  for (const section of sections) {
+    let caption = ""
+    for (const block of section.blocks) {
+      if (block.kind === "field") {
+        const field = block.field
+        const lone = field.kind === "choice" && field.options.length === 1 ? field.options[0].label : ""
+        questions.set(field, oneFormLine(field.label || caption || section.title || lone || field.name))
+        caption = ""
+        continue
+      }
+      caption = block.kind === "text" ? block.text : ""
+    }
+  }
+  return questions
+}
+
+// askFormQuestions turns an OMP ask form into Chat View questions, one per
+// named control the dialog stops on, in form order. formField tells the
+// daemon how the dialog takes the answer: "radio" and "checkbox" rows
+// (a multiple <select> draws as checkbox rows), a "select" dropdown, or a
+// "text" input. A form whose dialog also stops where no question stands (an
+// unnamed control, the Other row of a group whose options are all disabled)
+// is "terminal" throughout.
+function askFormQuestions(html: string): Array<Record<string, unknown>> {
+  const form = parseAskForm(html)
+  const questions = askFormFieldQuestions(form.sections)
+  const out: Array<Record<string, unknown>> = []
+  let unnamed = false
+  for (const field of form.fields) {
+    const enabled = field.options.filter((option) => !option.disabled)
+    // A group of only disabled options still stops on its Other row.
+    if (field.kind === "choice" && enabled.length === 0 && !field.other) continue
+    if (!field.name || (field.kind === "choice" && enabled.length === 0)) {
+      unnamed = true
+      continue
+    }
+    const formField = field.kind === "text" ? "text" : field.select && !field.multi ? "select" : field.multi ? "checkbox" : "radio"
+    const entry: Record<string, unknown> = {
+      id: field.name,
+      header: "",
+      question: questions.get(field) || field.name,
+      multiSelect: field.kind === "choice" && field.multi,
+      options: enabled.map((option) => ({ label: oneFormLine(option.label) || option.value, description: "" })),
+      formField,
+    }
+    const checked = enabled.flatMap((option, index) => option.checked ? [index] : [])
+    if (formField === "checkbox") {
+      if (checked.length > 0) entry.formChecked = checked
+    } else if (checked.length > 0) {
+      // Several checked radios: the last one wins, as in a browser.
+      entry.recommendedIndex = checked[checked.length - 1]
+    }
+    if (field.other) entry.formOther = true
+    // A required checkbox group or input may not be left empty.
+    if (field.required) entry.formRequired = true
+    if (formField === "text") {
+      // A prefilled field or a textarea is answered in the terminal: the
+      // daemon clears an input's one line before typing, which keeps
+      // neither a prefilled draft nor a textarea's other lines.
+      if (field.value) entry.formFilled = true
+      if (field.type === "textarea") entry.formMultiline = true
+      if (field.placeholder) entry.formPlaceholder = oneFormLine(field.placeholder)
+      // The checks OMP runs on submit, so Chat View can run them first: a
+      // refused answer leaves the form open with no word to the phone.
+      if (field.type !== "text" && field.type !== "textarea") entry.formType = field.type
+      if (field.pattern) entry.formPattern = field.pattern
+      if (field.min !== undefined) entry.formMin = field.min
+      if (field.max !== undefined) entry.formMax = field.max
+      if (field.minLength !== undefined) entry.formMinLength = field.minLength
+      if (field.maxLength !== undefined) entry.formMaxLength = field.maxLength
+    }
+    out.push(entry)
+  }
+  if (unnamed) {
+    for (const entry of out) entry.formField = "terminal"
   }
   return out
 }
@@ -771,9 +1488,21 @@ function agentKind(ctx: Record<string, unknown>): string {
   return firstString(agent.kind)
 }
 
+// Pi and OmO subagent extensions (pi-subagents and the like) run each
+// subagent as a headless child process (pi --mode json -p) that inherits the
+// parent's pane environment and loads this extension too. Only the terminal
+// UI owns a pane: a headless session announcing itself would repoint the
+// parent's pane, and its Chat View, at the subagent.
+function sessionIsHeadless(ctx: Record<string, unknown>): boolean {
+  if (agentSource !== "pi" && agentSource !== "omo") return false
+  if (typeof ctx.mode === "string") return ctx.mode !== "tui"
+  return ctx.hasUI === false
+}
+
 function send(eventName: string, event: unknown, ctx: unknown, extra: Record<string, unknown> = {}) {
   const eventObj = event && typeof event === "object" ? event as Record<string, unknown> : {}
   const ctxObj = ctx && typeof ctx === "object" ? ctx as Record<string, unknown> : {}
+  if (sessionIsHeadless(ctxObj)) return
   const payload: HookPayload = {
     hook_event_name: eventName,
     session_id: sessionID(eventObj, ctxObj),
@@ -808,6 +1537,7 @@ export default function moshiPiHook(pi: ExtensionAPI): void {
   })
 
   let lastAssistantMessage = ""
+  let lastStopError = ""
 
   pi.on("agent_end", (event) => {
     const messages = Array.isArray(event.messages) ? event.messages : []
@@ -815,19 +1545,404 @@ export default function moshiPiHook(pi: ExtensionAPI): void {
       const message = messages[index] as Record<string, unknown>
       if (message?.role === "assistant") {
         lastAssistantMessage = textFromMessage(message)
+        lastStopError = stopError(message)
         break
       }
     }
   })
 
   pi.on("agent_settled", (event, ctx) => {
-    send("AgentEnd", event, ctx, { last_assistant_message: lastAssistantMessage })
+    send("AgentEnd", event, ctx, { last_assistant_message: lastAssistantMessage, stop_error: lastStopError })
     lastAssistantMessage = ""
+    lastStopError = ""
   })
 
 
 
+  const ctxRecord = (ctx: unknown): Record<string, unknown> =>
+    ctx && typeof ctx === "object" ? ctx as unknown as Record<string, unknown> : {}
+  const asRecord = (value: unknown): Record<string, unknown> =>
+    value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {}
 
+  // Which extension registered ask_user: pi-ask-user and pi-agent-extensions
+  // both use the name and draw different forms. Pi keeps the first one.
+  const askUserForm = (): string => {
+    try {
+      const getAllTools = (pi as unknown as { getAllTools?: () => unknown[] }).getAllTools
+      const tools = typeof getAllTools === "function" ? getAllTools.call(pi) : []
+      const tool = asRecord((Array.isArray(tools) ? tools : []).find((t) => asRecord(t).name === "ask_user"))
+      const path = firstString(asRecord(tool.sourceInfo).path, asRecord(tool.sourceInfo).source)
+      const props = asRecord(asRecord(tool.parameters).properties)
+      if (path.includes("pi-ask-user") || "allowFreeform" in props) return "pi-ask-user"
+      if (path.includes("pi-agent-extensions") || "metadata" in props) return "pi-agent-extensions"
+    } catch {}
+    return ""
+  }
+
+  const optionLabel = (option: unknown): string => {
+    if (typeof option === "string") return option
+    const o = asRecord(option)
+    return firstString(o.label, o.title, o.text, o.value, o.name, o.option)
+  }
+  const cardOptions = (options: unknown, describe: boolean) =>
+    (Array.isArray(options) ? options : [])
+      .map((option) => ({ label: optionLabel(option), description: describe ? firstString(asRecord(option).description) : "" }))
+      .filter((option) => option.label)
+
+  // Each form's arguments, as the card's questions. formOther marks a
+  // question that ends in the form's free-text row.
+  const questionCard = (toolName: string, args: unknown): { form: string, questions: Array<Record<string, unknown>> } | null => {
+    const input = asRecord(args)
+    const list = Array.isArray(input.questions) ? input.questions.map(asRecord) : []
+    switch (toolName) {
+      case "ask_user_question":
+        return {
+          form: "rpiv",
+          questions: list.map((q) => ({
+            header: firstString(q.header),
+            question: firstString(q.question),
+            multiSelect: q.multiSelect === true,
+            options: cardOptions(q.options, true),
+            hasPreview: (Array.isArray(q.options) ? q.options : []).some((o) => firstString(asRecord(o).preview) !== ""),
+            formOther: true,
+          })),
+        }
+      case "ask_user": {
+        const form = askUserForm()
+        if (form === "pi-ask-user") {
+          const one = (q: Record<string, unknown>) => ({
+            header: "",
+            question: firstString(q.question),
+            multiSelect: q.allowMultiple === true,
+            options: cardOptions(q.options, true),
+            formOther: q.allowFreeform !== false,
+          })
+          return { form, questions: list.length > 0 ? list.map(one) : [one(input)] }
+        }
+        if (form === "pi-agent-extensions") {
+          // Pi's own selector, one dialog per question, single choice, with
+          // "Other (type your answer)" last; no options is a text input.
+          return {
+            form,
+            questions: list.map((q) => ({
+              header: firstString(q.header),
+              question: firstString(q.question),
+              multiSelect: false,
+              options: cardOptions(q.options, true),
+              formOther: true,
+            })),
+          }
+        }
+        return null
+      }
+      case "question":
+        return {
+          form: "pi-example",
+          questions: [{ header: "", question: firstString(input.question), multiSelect: false, options: cardOptions(input.options, true) }],
+        }
+      case "questionnaire":
+        return {
+          form: "pi-example",
+          questions: list.map((q) => ({
+            id: firstString(q.id),
+            header: firstString(q.label),
+            question: firstString(q.prompt),
+            multiSelect: false,
+            options: cardOptions(q.options, true),
+          })),
+        }
+      case "plan_mode_question":
+        return {
+          form: "pi-plan-mode",
+          questions: list.map((q) => ({
+            id: firstString(q.id),
+            header: firstString(q.header),
+            question: firstString(q.question),
+            multiSelect: false,
+            options: cardOptions(q.options, true),
+          })),
+        }
+      default:
+        return null
+    }
+  }
+
+  const pendingQuestions = new Map<string, string>()
+  const resolvePendingQuestion = (toolCallId: string, ctx: unknown) => {
+    const sessionId = pendingQuestions.get(toolCallId)
+    if (sessionId === undefined) return
+    pendingQuestions.delete(toolCallId)
+    // ctx may already belong to another session: name only the asking one.
+    send("QuestionResolved", {}, ctx, {
+      session_id: sessionId,
+      tool_use_id: toolCallId,
+      transcript_path: "",
+      model: "",
+      context_remaining: undefined,
+    })
+  }
+
+  let pendingPlanSessionId = ""
+  const resolvePendingPlan = (ctx: unknown) => {
+    if (!pendingPlanSessionId) return
+    const sessionId = pendingPlanSessionId
+    pendingPlanSessionId = ""
+    send("PlanResolved", {}, ctx, { session_id: sessionId, transcript_path: "", model: "", context_remaining: undefined })
+  }
+
+  let uiPrompt: { id: string, sessionId: string } | null = null
+  let uiPromptSequence = 0
+  const resolveUIPrompt = (ctx: unknown) => {
+    if (!uiPrompt) return
+    const { id, sessionId } = uiPrompt
+    uiPrompt = null
+    send("PermissionResolved", {}, ctx, {
+      session_id: sessionId,
+      tool_use_id: id,
+      transcript_path: "",
+      model: "",
+      context_remaining: undefined,
+    })
+  }
+
+  const resolveAll = (_event: unknown, ctx: unknown) => {
+    for (const toolCallId of [...pendingQuestions.keys()]) resolvePendingQuestion(toolCallId, ctx)
+    resolvePendingPlan(ctx)
+    resolveUIPrompt(ctx)
+  }
+  pi.on("session_start", resolveAll)
+  pi.on("before_agent_start", resolveAll)
+  pi.on("agent_start", resolveAll)
+  pi.on("session_shutdown", resolveAll)
+
+  pi.on("tool_execution_start", (event, ctx) => {
+    const card = questionCard(event.toolName, event.args)
+    if (!card) return
+    pendingQuestions.set(event.toolCallId, sessionID({}, ctxRecord(ctx)))
+    send("QuestionAsked", event, ctx, {
+      tool_use_id: event.toolCallId,
+      tool_name: event.toolName,
+      question_form: card.form,
+      questions: card.questions,
+    })
+  })
+
+  pi.on("tool_execution_end", (event, ctx) => {
+    resolvePendingQuestion(event.toolCallId, ctx)
+    if (event.toolName !== "plan_mode_complete" || event.isError) return
+    const result = asRecord(event.result)
+    const plan = firstString(asRecord(result.details).plan)
+    if (!plan.trim()) return
+    pendingPlanSessionId = sessionID({}, ctxRecord(ctx))
+    send("PlanReview", event, ctx, { tool_use_id: event.toolCallId, plan })
+  })
+
+  pi.on("ui_prompt_start", (event, ctx) => {
+    if (pendingQuestions.size > 0 || pendingPlanSessionId) return
+    resolveUIPrompt(ctx)
+    uiPromptSequence += 1
+    const id = "ui-prompt-" + Date.now().toString(36) + "-" + uiPromptSequence
+    uiPrompt = { id, sessionId: sessionID({}, ctxRecord(ctx)) }
+    const title = firstString(event.title)
+    if (event.kind === "confirm") {
+      send("PermissionRequest", event, ctx, { tool_use_id: id, tool_name: "confirm", reason: title })
+    } else {
+      send("PromptBlocked", event, ctx, { prompt_kind: event.kind, reason: title })
+    }
+  })
+
+  pi.on("ui_prompt_end", (_event, ctx) => {
+    resolveUIPrompt(ctx)
+  })
+
+  // Commands extensions register at runtime, for Chat View's command list;
+  // reported once per session, even when there are none (a restart without
+  // an extension clears what an earlier run stored), and again only when
+  // they change (a reload, a new extension).
+  const reportedCommands = new Map<string, string>()
+  const reportCommands = (_event: unknown, ctx: unknown) => {
+    const getCommands = (pi as unknown as { getCommands?: () => unknown[] }).getCommands
+    if (typeof getCommands !== "function") return
+    let commands: Array<{ name: string, description: string }> = []
+    try {
+      const all = getCommands.call(pi)
+      commands = (Array.isArray(all) ? all : [])
+        .map(asRecord)
+        .filter((command) => command.source === "extension" && firstString(command.name) !== "")
+        .map((command) => ({ name: firstString(command.name), description: firstString(command.description) }))
+    } catch {
+      return
+    }
+    const sessionId = sessionID({}, ctxRecord(ctx))
+    const encoded = JSON.stringify(commands)
+    if (encoded === reportedCommands.get(sessionId)) return
+    reportedCommands.set(sessionId, encoded)
+    send("Commands", {}, ctx, { commands })
+  }
+  pi.on("session_start", reportCommands)
+  pi.on("before_agent_start", reportCommands)
+
+  // pi-shift-router and the like switch models between turns: keep the
+  // session's model current without waiting for the next prompt.
+  pi.on("model_select", (event, ctx) => {
+    const model = modelLabel(event.model)
+    if (model) send("ModelSelect", event, ctx, { model })
+  })
+
+  // pi-subagents announces its agents on pi.events, whose handlers get no
+  // context: each agent belongs to the session current when it first shows
+  // up. Only the session's own agents are listed (an agent another agent or
+  // a workflow owns reports through its owner), with the session file its
+  // transcript lives in once pi has one. The list is sent when an agent's
+  // status, model, file or result changes, not on every usage tick.
+  const events = (pi as unknown as {
+    events?: { on?: (name: string, handler: (payload: unknown) => void) => unknown, emit?: (name: string, payload: unknown) => void }
+  }).events
+  let subagentContext: unknown = undefined
+  const trackSubagentContext = (_event: unknown, ctx: unknown) => {
+    subagentContext = ctx
+  }
+  const subagentSessions = new Map<string, Map<string, Record<string, unknown>>>()
+  const subagentOwner = new Map<string, string>()
+  const subagentToolUses = new Map<string, string>()
+  const reportedSubagents = new Map<string, string>()
+  const clip = (text: unknown, max: number) => {
+    const value = firstString(text as string)
+    return value.length > max ? value.slice(0, max) + "…" : value
+  }
+  const reportSubagents = (sessionId: string) => {
+    const agents = [...(subagentSessions.get(sessionId)?.values() ?? [])]
+    const encoded = JSON.stringify(agents)
+    if (encoded === reportedSubagents.get(sessionId)) return
+    reportedSubagents.set(sessionId, encoded)
+    // Addressed to the agent's own session, which a later switch may have
+    // left; a copy, since the envelope is serialized later and agents change.
+    send("Subagents", {}, subagentContext, { session_id: sessionId, transcript_path: "", model: "", context_remaining: undefined, subagents: JSON.parse(encoded) })
+  }
+  const piSubagentsLoaded = (): boolean => {
+    try {
+      const all = (pi as unknown as { getAllTools?: () => unknown[] }).getAllTools?.call(pi)
+      return (Array.isArray(all) ? all : []).some((tool) => {
+        const record = asRecord(tool)
+        return record.name === "Agent" && firstString(asRecord(record.sourceInfo).path as string).includes("pi-subagents")
+      })
+    } catch {
+      return false
+    }
+  }
+  pi.on("session_start", (event, ctx) => {
+    trackSubagentContext(event, ctx)
+    // With pi-subagents loaded, each session reports its list once, an empty
+    // one included, so agents a reload or restart left behind stop showing
+    // as running.
+    const sessionId = sessionID({}, ctxRecord(ctx))
+    if (sessionId && !reportedSubagents.has(sessionId) && piSubagentsLoaded()) reportSubagents(sessionId)
+  })
+  pi.on("before_agent_start", trackSubagentContext)
+  pi.on("agent_start", trackSubagentContext)
+
+  // A running agent's events leave its session file out; the extension's
+  // own "get" RPC has it once Pi created the session, which can be after the
+  // agent started, so it is asked again while the agent runs.
+  const askingSessionFile = new Set<string>()
+  const sessionFileTries = new Map<string, number>()
+  let rpcSeq = 0
+  const askSessionFile = (id: string) => {
+    if (!events || typeof events.emit !== "function" || typeof events.on !== "function" || askingSessionFile.has(id)) return
+    askingSessionFile.add(id)
+    const requestId = "moshi-hook-" + (++rpcSeq)
+    let off: unknown
+    const done = () => {
+      askingSessionFile.delete(id)
+      if (typeof off === "function") off()
+    }
+    const timer = setTimeout(done, 5000)
+    off = events.on("subagents:rpc:get:reply:" + requestId, (reply: unknown) => {
+      clearTimeout(timer)
+      done()
+      const sessionFile = firstString(asRecord(asRecord(asRecord(reply).data).agent).sessionFile as string)
+      const sessionId = subagentOwner.get(id)
+      const agent = sessionId ? subagentSessions.get(sessionId)?.get(id) : undefined
+      if (!sessionId || !agent || agent.sessionFile || agent.completedAt !== undefined) return
+      if (!sessionFile) {
+        const tries = (sessionFileTries.get(id) ?? 0) + 1
+        sessionFileTries.set(id, tries)
+        if (tries < 90) setTimeout(() => askSessionFile(id), 2000)
+        return
+      }
+      agents(sessionId).set(id, { ...agent, sessionFile })
+      reportSubagents(sessionId)
+    })
+    try {
+      events.emit("subagents:rpc:get", { requestId, agentId: id })
+    } catch {
+      clearTimeout(timer)
+      done()
+    }
+  }
+  const agents = (sessionId: string) => {
+    let list = subagentSessions.get(sessionId)
+    if (!list) subagentSessions.set(sessionId, list = new Map())
+    return list
+  }
+  const onSubagent = (payload: unknown) => {
+    const info = asRecord(payload)
+    const id = firstString(info.id as string)
+    if (!id || info.parentAgentId !== undefined || info.workflowId !== undefined) return
+    let sessionId = subagentOwner.get(id)
+    if (!sessionId) {
+      if (subagentContext === undefined) return
+      sessionId = sessionID({}, ctxRecord(subagentContext))
+      if (!sessionId) return
+      subagentOwner.set(id, sessionId)
+    }
+    const list = agents(sessionId)
+    const previous = list.get(id) ?? {}
+    const agent: Record<string, unknown> = {
+      id,
+      type: firstString(info.type as string, previous.type as string),
+      description: clip(info.description, 500) || previous.description,
+      status: firstString(info.status as string, previous.status as string),
+      startedAt: typeof info.startedAt === "number" ? info.startedAt : previous.startedAt,
+      completedAt: typeof info.completedAt === "number" ? info.completedAt : previous.completedAt,
+      model: firstString(info.model as string, previous.model as string) || undefined,
+      sessionFile: firstString(info.sessionFile as string, previous.sessionFile as string) || undefined,
+      result: clip(info.result, 2000) || previous.result,
+      error: clip(info.error, 2000) || previous.error,
+      toolUseId: subagentToolUses.get(id) ?? previous.toolUseId,
+    }
+    list.delete(id)
+    list.set(id, agent)
+    // The newest 50; the parent's subagents:record entries keep the rest.
+    while (list.size > 50) list.delete(list.keys().next().value as string)
+    reportSubagents(sessionId)
+    if (!agent.sessionFile && agent.completedAt === undefined) askSessionFile(id)
+  }
+  if (events && typeof events.on === "function") {
+    for (const name of ["created", "started", "steered", "completed", "failed", "usage", "compacted"]) {
+      try {
+        events.on("subagents:" + name, onSubagent)
+      } catch {}
+    }
+  }
+  // The Agent tool's result names the agent it ran, which ties the agent's
+  // tab to the tool call in the parent's transcript.
+  const linkSubagentTool = (event: Record<string, unknown>) => {
+    if (event.toolName !== "Agent") return
+    const details = asRecord(asRecord(event.result ?? event.partialResult).details)
+    const agentId = firstString(details.agentId as string)
+    const toolUseId = firstString(event.toolCallId as string)
+    if (!agentId || !toolUseId || subagentToolUses.get(agentId) === toolUseId) return
+    subagentToolUses.set(agentId, toolUseId)
+    const sessionId = subagentOwner.get(agentId)
+    const agent = sessionId ? subagentSessions.get(sessionId)?.get(agentId) : undefined
+    if (sessionId && agent) {
+      agents(sessionId).set(agentId, { ...agent, toolUseId })
+      reportSubagents(sessionId)
+    }
+  }
+  pi.on("tool_execution_update", (event) => linkSubagentTool(event as Record<string, unknown>))
+  pi.on("tool_execution_end", (event) => linkSubagentTool(event as Record<string, unknown>))
 
   pi.on("session_shutdown", (event, ctx) => {
     send("SessionEnd", event, ctx)

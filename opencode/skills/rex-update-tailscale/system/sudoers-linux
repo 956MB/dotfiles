@@ -1,0 +1,2 @@
+# /etc/sudoers.d/rex-update-tailscale (Fedora). Allows ONLY starting the root-owned unit.
+bays ALL=(root) NOPASSWD: /usr/bin/systemctl start --no-block tailscale-update.service

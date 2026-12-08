@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Update Tailscale on the Mac Studio (Homebrew CLI) and Fedora (dnf) in one go.
+# Fedora commands travel through Rex (scripts/rex-fedora-run), not SSH.
+# Usage: bash ~/dotfiles/scripts/rex-update-tailscale [--dry-run]
+set -uo pipefail
+
+main() {
+    if [ "$(uname -s)" != Darwin ]; then
+        printf 'Run this coordinator on the Mac Studio, not Fedora.\n' >&2
+        exit 1
+    fi
+    local repo=$HOME/dotfiles arg=${1:-} mac=0 fed=0
+    case "$arg" in ""|--dry-run) ;; *) printf 'Usage: %s [--dry-run]\n' "$0" >&2; exit 2 ;; esac
+    command -v rex >/dev/null || { printf 'rex not found\n' >&2; exit 1; }
+    cd "$repo" || exit 1
+
+    printf '== Fedora ==\n'
+    # Fedora first: its restart can't drop the Mac's local Rex server.
+    python3 scripts/rex-fedora-run bash -lc "bash \"\$HOME/dotfiles/scripts/tailscale-self-update\" $arg" || fed=$?
+    printf '== Mac Studio ==\n'
+    bash scripts/tailscale-self-update $arg || mac=$?
+
+    printf '== Summary ==\nFedora: %s\nMac: %s\n' \
+        "$([ $fed = 0 ] && echo ok || echo "FAILED ($fed)")" "$([ $mac = 0 ] && echo ok || echo "FAILED ($mac)")"
+    printf 'Logs: Mac ~/Library/Logs/rex-update-tailscale.log; Fedora ~/.local/state/rex-update-tailscale.log + journalctl -u tailscale-update\n'
+    [ $fed = 0 ] && [ $mac = 0 ]
+}
+
+main "$@"

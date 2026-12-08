@@ -1,0 +1,2 @@
+# /etc/sudoers.d/rex-update-tailscale (macOS). Allows ONLY restarting the brew tailscaled LaunchDaemon.
+bays ALL=(root) NOPASSWD: /bin/launchctl kickstart -k system/sh.brew.tailscale
